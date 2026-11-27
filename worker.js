@@ -3906,6 +3906,35 @@ async function handleArchiveWrite(request, env) {
       return handleShare(request, env);
     }
 
+    // A card saved as a share carries its own name. This answers "what is that name"
+    // without a surface having to keep the link: the pair is here.
+    if (url.pathname === "/find" && request.method === "GET") {
+      const want = String(url.searchParams.get("n") || "").trim().toLowerCase();
+      if (!want) return json({ error: "Need n" }, 400);
+      if (!env.LTM) return json({ ok: false, error: "No bucket" }, 503);
+      try {
+        const listed = await env.LTM.list({ prefix: "share/", limit: 200 });
+        const keys = ((listed && listed.objects) || []).map((o) => o.key).filter(Boolean).slice(-120);
+        for (const key of keys.reverse()) {
+          const got = await env.LTM.get(key);
+          const html = got && typeof got.text === "function" ? await got.text() : String(got || "");
+          const title = ((html.match(/<title[^>]*>([^<]*)/i) || [])[1] || "").trim();
+          if (title.toLowerCase() !== want) continue;
+          const text = html
+            .replace(/<script[\s\S]*?<\/script>/gi, " ")
+            .replace(/<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          const id = key.replace(/^share\//, "").replace(/\.html$/, "");
+          return json({ ok: true, n: title, key, url: "/s/" + id, text: text.slice(0, 4000) });
+        }
+        return json({ ok: false, error: "not_found", scanned: keys.length });
+      } catch (err) {
+        return json({ ok: false, error: "find_failed", message: String(err && err.message || err) }, 502);
+      }
+    }
+
     if (url.pathname.indexOf("/s/") === 0 && request.method === "GET") {
       const id = url.pathname.slice(3);
       if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) return new Response("Not found", { status: 404, headers: cH });
