@@ -3922,18 +3922,44 @@ async function handleArchiveWrite(request, env) {
           if (title.toLowerCase() !== want) continue;
           // The card's own markup is carried inside the share page escaped once, so it is
           // decoded before the tags are taken out; otherwise the words come back as code.
-          const decoded = html
+          const unescape = (value) => String(value)
             .replace(/&lt;/g, "<")
             .replace(/&gt;/g, ">")
             .replace(/&quot;/g, '"')
             .replace(/&#39;/g, "'")
+            .replace(/&nbsp;/g, " ")
             .replace(/&amp;/g, "&");
-          const text = decoded
+          // The share page escapes the card once, and the card can carry its own
+          // escape: one pass leaves an ampersand reading as "&amp;", so the pass runs
+          // until it stops changing anything.
+          let decoded = String(html);
+          for (let pass = 0; pass < 3; pass += 1) {
+            const next = unescape(decoded);
+            if (next === decoded) break;
+            decoded = next;
+          }
+          const flat = decoded
+            // Only the page's own head goes: the card is carried escaped inside the
+            // body, so its <title> is the document's name and belongs in the text.
+            .replace(/<head[\s\S]*?<\/head>/i, " ")
             .replace(/<script[\s\S]*?<\/script>/gi, " ")
             .replace(/<style[\s\S]*?<\/style>/gi, " ")
             .replace(/<[^>]+>/g, " ")
             .replace(/\s+/g, " ")
             .trim();
+          // The page opens with the name it was filed under and the card states it
+          // again; the name is returned as `n`, so the text carries it once.
+          let text = flat;
+          const named = title ? title + " " : "";
+          if (named) {
+            let seen = 0;
+            while (text.toLowerCase().startsWith(named.toLowerCase())) {
+              text = text.slice(named.length).trim();
+              seen += 1;
+              if (seen > 5) break;
+            }
+            if (seen) text = named + text;
+          }
           const id = key.replace(/^share\//, "").replace(/\.html$/, "");
           return json({ ok: true, n: title, key, url: "/s/" + id, text: text.slice(0, 4000) });
         }
