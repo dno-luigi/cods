@@ -3800,6 +3800,61 @@ export default {
       return json({ store: env.ARCHIVE ? "archive" : env.KV ? "kv" : null, count: items.length, items });
     }
 
+
+// ─── the archive as the one place an answer lives ───────────────────────────
+// One record per exchange: what was asked, what he said, when, and which app and
+// surface it came from. The app keeps its own object - a take, a thread, a document -
+// and writes the words here, so any app can ask "have we got this?" and get it back.
+function archiveTokens(text) {
+  const stop = new Set(["the","a","an","to","of","in","on","for","and","or","is","are","was","were","do","does","did","i","me","my","you","your","it","this","that","how","what","when","where","why","who","can","should","would","with","about","from","at","by","as","be","if","so","not","no","yes","up","out"]);
+  return Array.from(new Set(String(text || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
+    .filter((w) => w && w.length > 1 && !stop.has(w))
+    .map((w) => (w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w))));
+}
+
+function archiveOverlap(one, two) {
+  const a = new Set(one || []), b = new Set(two || []);
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const w of a) if (b.has(w)) shared += 1;
+  return shared / (a.size + b.size - shared);
+}
+
+async function handleArchiveWrite(request, env) {
+  const { body, error } = await readBody(request);
+  if (error) return error;
+  const asked = String(body.asked || "").trim().slice(0, 400);
+  const answered = String(body.answered || "").trim().slice(0, 2000);
+  if (!asked || !answered) return json({ error: "Send asked and answered" }, 400);
+  const store = arcStore(env);
+  if (!store) return json({ error: "No archive store is bound" }, 503);
+  let log = [];
+  try {
+    const raw = await store.get(ARCHIVE_LOG_KEY);
+    log = raw ? JSON.parse(raw) : [];
+  } catch (err) {
+    log = [];
+  }
+  if (!Array.isArray(log)) log = [];
+  const row = {
+    asked,
+    answered,
+    tokens: archiveTokens(asked),
+    at: new Date().toISOString(),
+    owner: String(body.owner || "").slice(0, 80) || null,
+    station: String(body.station || "").slice(0, 40) || null,
+    surface: String(body.surface || "").slice(0, 40) || null,
+    app: String(body.app || "").slice(0, 40) || null,
+  };
+  const kept = log.filter((x) => x && !(String(x.asked) === asked && (x.owner || null) === row.owner));
+  kept.push(row);
+  const trimmed = kept.slice(-500);
+  await store.put(ARCHIVE_LOG_KEY, JSON.stringify(trimmed));
+  return json({ ok: true, count: trimmed.length, at: row.at });
+}
+
+    if (url.pathname === "/archive" && request.method === "POST") return handleArchiveWrite(request, env);
+
     if (url.pathname === "/archive") {
       const arc = arcStore(env);
       let log = [];
@@ -3811,10 +3866,26 @@ export default {
           log = [];
         }
       }
+      const wanted = String(url.searchParams.get("text") || "").trim();
+      const surface = String(url.searchParams.get("surface") || "").trim();
+      const owner = String(url.searchParams.get("owner") || "").trim();
+      let match = null;
+      if (wanted && Array.isArray(log)) {
+        const want = archiveTokens(wanted);
+        for (const row of log) {
+          if (!row || !row.answered) continue;
+          if (surface && row.surface && row.surface !== surface) continue;
+          if (owner && row.owner && row.owner !== owner) continue;
+          const score = archiveOverlap(want, row.tokens || archiveTokens(row.asked));
+          if (!match || score > match.score) match = { asked: row.asked, answered: row.answered, at: row.at, app: row.app || null, score: Number(score.toFixed(2)) };
+        }
+        if (match && match.score < 0.6) match = null;
+      }
       return json({
         store: env.ARCHIVE ? "archive" : env.KV ? "kv" : null,
         count: Array.isArray(log) ? log.length : 0,
         log: Array.isArray(log) ? log.slice(0, 50) : [],
+        match,
       });
     }
 
