@@ -3920,7 +3920,15 @@ async function handleArchiveWrite(request, env) {
           const html = got && typeof got.text === "function" ? await got.text() : String(got || "");
           const title = ((html.match(/<title[^>]*>([^<]*)/i) || [])[1] || "").trim();
           if (title.toLowerCase() !== want) continue;
-          const text = html
+          // The card's own markup is carried inside the share page escaped once, so it is
+          // decoded before the tags are taken out; otherwise the words come back as code.
+          const decoded = html
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&amp;/g, "&");
+          const text = decoded
             .replace(/<script[\s\S]*?<\/script>/gi, " ")
             .replace(/<style[\s\S]*?<\/style>/gi, " ")
             .replace(/<[^>]+>/g, " ")
