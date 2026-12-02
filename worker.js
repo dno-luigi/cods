@@ -358,7 +358,9 @@ body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;dis
 .card-q{white-space:pre-wrap;font-size:15px}
 .front .card-q{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .front .card-q.open{display:block;overflow:visible}
-.card-a{white-space:normal}
+/* An answer can be a whole filing: the card keeps its own shape and the document
+   scrolls inside it, the way a framed page does. */
+.card-a{white-space:normal;max-height:62vh;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 /* A stored answer can be a whole page: it arrives as a frame, not as text. The
    card keeps its own shape; the page scrolls inside it. */
 .doc-frame{display:block;width:100%;height:340px;border:1px solid var(--line);border-radius:10px;background:#fff}
@@ -4284,6 +4286,13 @@ function lookupKey(s) {
     .replace(/[\s.,;:!?"'\u201c\u201d]+$/, "");
 }
 
+// A code is heard however it is said: KYLE003, Kyle 003 and kyle003 are one word.
+// Only the spaces and the case are let go, so "kyle 003" and "kyle003" meet while two
+// different words still do not.
+function codeKey(s) {
+  return normalized(s).replace(/[^a-z0-9]/g, "");
+}
+
 // What this question should run on: an explicit pick, the model this person
 // chose last time, or nothing so the usual order applies.
 async function pickModel(env, body) {
@@ -6034,6 +6043,126 @@ async function handleRead(env, url) {
 // be script on our domain.
 const SHARE_MAX = 200000;
 
+/* ---------------------------------------------------------------- the page as words
+ * A code can name a page, and the page is what the card should read like: a filing with
+ * a letterhead, numbered sections, lists and a signature block. The share keeps the card
+ * it was made from escaped inside its own markup, so the page is taken back out of it and
+ * laid down as markdown. Nothing is invented here: headings, paragraphs, list items and
+ * tables are the document's own, and the card's markdown renderer does the typesetting.
+ */
+
+// One pass of the entities a page carries. `&amp;` is last: undoing it first would turn a
+// written "&amp;lt;" into a tag that was never there.
+function unescapeEntities(value) {
+  return String(value == null ? "" : value)
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (m, num) => String.fromCharCode(Number(num)))
+    .replace(/&amp;/gi, "&");
+}
+
+// The words inside one element, with the mark that element carried. Tags that mean
+// nothing to markdown fall away as a space, never as a join.
+function mdWords(html) {
+  return String(html == null ? "" : html)
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<(\/?)(strong|b)\b[^>]*>/gi, "**")
+    .replace(/<(\/?)(em|i)\b[^>]*>/gi, "*")
+    .replace(/<(\/?)(code|kbd|samp)\b[^>]*>/gi, "`")
+    .replace(/<a\b[^>]*?href\s*=\s*"([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (m, href, text) =>
+      /^https?:\/\//i.test(href) ? "[" + mdWords(text) + "](" + href + ")" : mdWords(text))
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function mdTable(table) {
+  const rows = (String(table).match(/<tr\b[\s\S]*?<\/tr>/gi) || [])
+    .map((row) =>
+      (row.match(/<t[hd]\b[^>]*>[\s\S]*?<\/t[hd]>/gi) || []).map((cell) =>
+        mdWords(cell.replace(/^<t[hd]\b[^>]*>/i, "").replace(/<\/t[hd]\s*>$/i, ""))
+      )
+    )
+    .filter((cells) => cells.length);
+  if (!rows.length) return "";
+  const width = rows.reduce((most, cells) => Math.max(most, cells.length), 0);
+  const line = (cells) => "| " + Array.from({ length: width }, (_, i) => cells[i] || "").join(" | ") + " |";
+  const out = [line(rows[0]), "| " + Array.from({ length: width }, () => "---").join(" | ") + " |"];
+  for (let i = 1; i < rows.length; i += 1) out.push(line(rows[i]));
+  return out.join("\n");
+}
+
+function htmlToMarkdown(html) {
+  let s = String(html == null ? "" : html);
+  s = s.replace(/<!--[\s\S]*?-->/g, " ");
+  // Chrome a reader does not need, and anything that would run: the card is words.
+  s = s.replace(/<(script|style|iframe|object|noscript|svg|template|button|form|input|select|textarea)\b[\s\S]*?<\/\1>/gi, " ");
+  s = s.replace(/<(script|style|iframe|object|noscript|svg|template|meta|link|input)\b[^>]*\/?>/gi, " ");
+  s = s.replace(/<table\b[\s\S]*?<\/table>/gi, (table) => "\n\n" + mdTable(table) + "\n\n");
+  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (m, level, inner) =>
+    "\n\n" + "#".repeat(Math.max(1, Number(level) - 1)) + " " + mdWords(inner) + "\n\n");
+  s = s.replace(/<(\/?)(strong|b)\b[^>]*>/gi, "**");
+  s = s.replace(/<(\/?)(em|i)\b[^>]*>/gi, "*");
+  s = s.replace(/<a\b[^>]*?href\s*=\s*"([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (m, href, text) =>
+    /^https?:\/\//i.test(href) ? "[" + mdWords(text) + "](" + href + ")" : mdWords(text));
+  s = s.replace(/<li\b[^>]*>/gi, "\n- ");
+  s = s.replace(/<\/li\s*>/gi, "\n");
+  s = s.replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n");
+  s = s.replace(/<\/(p|div|section|header|footer|article|aside|blockquote|ul|ol|tr|figure|figcaption|table|main)\s*>/gi, "\n\n");
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<[^>]*>/g, " ");
+  s = unescapeEntities(s);
+  s = s
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .join("\n");
+  return s.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// The page a share carries, as markdown. A share of ordinary words is left alone: only a
+// card that was itself a page is decoded and laid out, and only when it is big enough to
+// be a document rather than a sentence that happens to contain a tag.
+function documentMarkdown(pageHtml) {
+  const held = /<div class="body">([\s\S]*?)<\/div>\s*<footer/i.exec(String(pageHtml || ""));
+  if (!held) return null;
+  let decoded = held[1];
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = unescapeEntities(decoded);
+    if (next === decoded) break;
+    decoded = next;
+  }
+  if (!/<!doctype\s+html|<html[\s>]|<article[\s>]/i.test(decoded)) return null;
+  const titled = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(decoded);
+  const name = titled ? unescapeEntities(titled[1]).replace(/\s+/g, " ").trim() : "";
+  const article = /<article\b[\s\S]*<\/article>/i.exec(decoded);
+  const laid = htmlToMarkdown(article ? article[0] : decoded);
+  if (laid.length < 200) return null;
+  const whole = name && !laid.startsWith("# ") ? "# " + name + "\n\n" + laid : laid;
+  if (whole.length <= 24000) return whole;
+  // A card ends on a paragraph, never in the middle of a word.
+  const cut = whole.slice(0, 24000);
+  const stop = cut.lastIndexOf("\n\n");
+  return (stop > 12000 ? cut.slice(0, stop) : cut).trim();
+}
+
+async function shareAsMarkdown(env, sharePath) {
+  if (!env || !env.LTM) return null;
+  const id = String(sharePath || "").replace(/^\/s\//, "").trim();
+  if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) return null;
+  try {
+    const got = await env.LTM.get("share/" + id + ".html");
+    if (!got) return null;
+    const page = typeof got.text === "function" ? await got.text() : String(got || "");
+    return documentMarkdown(page);
+  } catch (err) {
+    return null;
+  }
+}
+
 function shareEsc(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, "&amp;")
@@ -6694,24 +6823,37 @@ async function araMeans(env, term) {
   const binder = env && env.ARA;
   const said = String(term || "").trim();
   if (!binder || typeof binder.fetch !== "function" || !said) return [];
-  try {
-    const res = await binder.fetch("https://ara/domains/means?term=" + encodeURIComponent(said), {
-      signal: AbortSignal.timeout(3000),
-    });
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data || !data.ok) return [];
-    const rows = Array.isArray(data.matches) ? data.matches : data.means ? [data] : [];
-    return rows
-      .filter((row) => row && row.means)
-      .map((row) => ({
-        key: row.term,
-        asked: row.term,
-        answer: String(row.means),
-        layer: row.domain || null,
-      }));
-  } catch (err) {
-    return [];
+  // The term as typed, then the spellings the registry keeps: a code typed with a
+  // space or a capital is the same word, and her table is read until one of them
+  // lands rather than making the operator type it her way.
+  const plain = normalized(said);
+  const spellings = [];
+  for (const shape of [said, plain, plain.replace(/\s+/g, ""), plain.replace(/[^a-z0-9 ]/g, ""), codeKey(said)]) {
+    const one = String(shape || "").trim();
+    if (one && !spellings.includes(one)) spellings.push(one);
   }
+  for (const spelling of spellings.slice(0, 5)) {
+    try {
+      const res = await binder.fetch("https://ara/domains/means?term=" + encodeURIComponent(spelling), {
+        signal: AbortSignal.timeout(3000),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) continue;
+      const rows = Array.isArray(data.matches) ? data.matches : data.means ? [data] : [];
+      const found = rows
+        .filter((row) => row && row.means)
+        .map((row) => ({
+          key: row.term,
+          asked: row.term,
+          answer: String(row.means),
+          layer: row.domain || null,
+        }));
+      if (found.length) return found;
+    } catch (err) {
+      /* one spelling failing is not the word failing: the next one is tried */
+    }
+  }
+  return [];
 }
 
 async function storedHit(env, question) {
@@ -7198,8 +7340,16 @@ async function handleChat(request, env, emit) {
       thinking,
     });
   }
+  // A word she keeps in her registry is not a question to put back to him, however her
+  // pass read the ask: typing KYLE 003 instead of kyle003 asks what the code means, not
+  // what he meant, and the card answers from the registry instead of asking again.
+  const registryHit = knownNow.some(
+    (row) =>
+      lookupKey(row.key || row.asked || "") === lookupKey(prompt) ||
+      codeKey(row.key || row.asked || "") === codeKey(prompt)
+  );
   // He answered it on the card: asking the same thing again would be a loop.
-  if (ara.bound && !answeredBefore && (ara.move === "none" || ara.clarify)) {
+  if (ara.bound && !answeredBefore && !registryHit && (ara.move === "none" || ara.clarify)) {
     step("ara", "no action fits, so the card asks");
     return json({
       prompt,
@@ -7257,13 +7407,22 @@ async function handleChat(request, env, emit) {
     // She was told what this word means: that is the answer, and the model is not
     // asked to guess at a word she already holds.
     const known = knownNow.find(
-      (row) => lookupKey(row.key || row.asked || "") === lookupKey(prompt)
+      (row) =>
+        lookupKey(row.key || row.asked || "") === lookupKey(prompt) ||
+        codeKey(row.key || row.asked || "") === codeKey(prompt)
     );
     const herWords = String(ara.text || "").trim();
-    const words = known ? herWords || String(known.answer || "").trim() : "";
+    let words = known ? herWords || String(known.answer || "").trim() : "";
     // A code can also name a page this Worker serves; the words are hers, and the
     // page rides along as the link to the filing rather than as its markup.
     const share = known && /^\/s\/[a-z0-9]+$/i.test(String(known.answer || "").trim()) ? String(known.answer).trim() : null;
+    // A code that names a page is answered with that page, laid out as the document it
+    // is: headings, sections and lists, never the flattened strip of toolbar words the
+    // decision pass carries back.
+    if (share) {
+      const asPage = await shareAsMarkdown(env, share).catch(() => null);
+      if (asPage) words = asPage;
+    }
     if (words && !looksLikeClarifier(words, [])) {
       const knownJudged = await decideForShortcut(ara, step);
       const knownSlim = knownJudged.decision ? slimDecision(knownJudged.decision) : null;
