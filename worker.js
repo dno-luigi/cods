@@ -4397,7 +4397,7 @@ async function noteAttempt(env, domain, model, ok) {
 // when the binding is present she must decide, and a refusal, a timeout or no
 // decision stops the request before any model is called. Unbound (tests, local
 // dev) falls through untouched.
-async function askAra(env, text, stored) {
+async function askAra(env, text, stored, known) {
   const binder = env && env.ARA;
   if (!binder || typeof binder.fetch !== "function") return { ok: true, bound: false };
   try {
@@ -4408,7 +4408,7 @@ async function askAra(env, text, stored) {
         text: String(text || ""),
         domain: "cards",
         surface: "cards",
-        ...(stored ? { stored } : {})
+        ...(Array.isArray(known) && known.length ? { stored: known } : stored ? { stored } : {})
       }),
       signal: AbortSignal.timeout(8000),
     });
@@ -4444,6 +4444,8 @@ async function askAra(env, text, stored) {
 const ACTION_INTENT = {
   answer: "answer",
   search: "answer",
+  recordings: "answer",
+  result: "answer",
   fetch: "answer",
   card: "build",
   merge: "build",
@@ -6679,6 +6681,35 @@ async function approvedHit(env, prompt) {
 // The store answers a question it already holds. It reads the truth records the
 // page keeps - master first, then the rest by confidence - and names the layer
 // it came from so a stored answer is never mistaken for a generated one.
+// What she was told a word means, asked of her own registry rather than of a model.
+// A place he named once — a case, a filing, a one-word code like KYLE003 — comes back
+// as her words about it, so the card shows those instead of a model wondering aloud
+// what kind of thing the word might be. Every miss, every error and every slow answer
+// returns nothing, and the ordinary path runs exactly as it did before.
+async function araMeans(env, term) {
+  const binder = env && env.ARA;
+  const said = String(term || "").trim();
+  if (!binder || typeof binder.fetch !== "function" || !said) return [];
+  try {
+    const res = await binder.fetch("https://ara/domains/means?term=" + encodeURIComponent(said), {
+      signal: AbortSignal.timeout(3000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.ok) return [];
+    const rows = Array.isArray(data.matches) ? data.matches : data.means ? [data] : [];
+    return rows
+      .filter((row) => row && row.means)
+      .map((row) => ({
+        key: row.term,
+        asked: row.term,
+        answer: String(row.means),
+        layer: row.domain || null,
+      }));
+  } catch (err) {
+    return [];
+  }
+}
+
 async function storedHit(env, question) {
   const box = truthStore(env);
   const q = lookupKey(question);
@@ -7110,6 +7141,9 @@ async function handleChat(request, env, emit) {
   // about nothing. Mind reads it the same way, in the same order.
   const storeOff = body.use_cache === false || body.audit === true;
   const heldNow = storeOff ? null : await storedHit(env, prompt).catch(() => null);
+  // What she already holds for this word, read the same way and passed to her, so her
+  // decision is about what is there rather than about nothing.
+  const knownNow = storeOff ? [] : await araMeans(env, prompt).catch(() => []);
   // Truth is the source, so when this Worker's own store is empty the pair is
   // read from there before she is asked — the order mind reads them in. A miss
   // here is the same miss mind has.
@@ -7124,7 +7158,7 @@ async function handleChat(request, env, emit) {
     : farNow
       ? { layer: farNow.layer, answer: farNow.answer, key: "truth:" + farNow.id, id: farNow.id }
       : null;
-  const ara = await askAra(env, prompt, pairNow);
+  const ara = await askAra(env, prompt, pairNow, knownNow);
   if (!ara.ok) {
     step("ara", "no decision (" + ara.reason + ")");
     return json({ error: { code: "ara_no_decision", message: "ARA did not decide (" + ara.reason + ")." } }, 502);
@@ -7216,6 +7250,33 @@ async function handleChat(request, env, emit) {
   // The store is read for every ask except the ones that want something newer
   // than it holds: a search or a page fetch is that request.
   if (body.use_cache !== false && body.audit !== true && ara.move !== "search" && ara.move !== "fetch") {
+    // She was told what this word means: that is the answer, and the model is not
+    // asked to guess at a word she already holds.
+    const known = knownNow.find(
+      (row) => lookupKey(row.key || row.asked || "") === lookupKey(prompt)
+    );
+    if (known && !looksLikeClarifier(known.answer, [])) {
+      const knownJudged = await decideForShortcut(ara, step);
+      const knownSlim = knownJudged.decision ? slimDecision(knownJudged.decision) : null;
+      step("ara", "means · " + (known.layer || "registry"));
+      return json({
+        prompt,
+        answer: known.answer,
+        response: known.answer,
+        cards: [{ q: prompt, a: known.answer, provider: "ara", decision: knownSlim }],
+        provider: "ara",
+        route: "means",
+        ara: araInfo,
+        source: "ara",
+        cacheSource: "ara:means",
+        means: { term: known.key || known.asked || null, domain: known.layer || null },
+        decision: knownSlim,
+        decision_error: knownJudged.error,
+        approved: false,
+        cached: true,
+        thinking,
+      });
+    }
     const held = heldNow || (await storedHit(env, prompt));
     if (held && looksLikeClarifier(held.record.answer, [])) {
       // The record is a question asking what to do, not an answer to it. Serving
