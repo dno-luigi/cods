@@ -3971,6 +3971,24 @@ async function handleArchiveWrite(request, env) {
       }
     }
 
+    // The page a share carries, as a page rather than as the share's wrapper. The dial
+    // has no bucket of its own and no reader for the escaped markup, so it asks here and
+    // frames what comes back.
+    if (url.pathname === "/page" && request.method === "GET") {
+      const want = String(url.searchParams.get("share") || "").trim();
+      const id = want.replace(/^\/?s\//, "").replace(/^share\//, "").replace(/\.html$/, "");
+      if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) return new Response("Not found", { status: 404, headers: cH });
+      if (!env.LTM) return new Response("No bucket", { status: 503, headers: cH });
+      const got = await env.LTM.get("share/" + id + ".html");
+      if (!got) return new Response("That link is gone", { status: 404, headers: cH });
+      const pageHtml = typeof got.text === "function" ? await got.text() : String(got || "");
+      const page = documentPage(pageHtml);
+      if (!page) return new Response("Not a page", { status: 404, headers: cH });
+      return new Response(page, {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...cH },
+      });
+    }
+
     if (url.pathname.indexOf("/s/") === 0 && request.method === "GET") {
       const id = url.pathname.slice(3);
       if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) return new Response("Not found", { status: 404, headers: cH });
