@@ -6043,12 +6043,10 @@ async function handleRead(env, url) {
 // be script on our domain.
 const SHARE_MAX = 200000;
 
-/* ---------------------------------------------------------------- the page as words
- * A code can name a page, and the page is what the card should read like: a filing with
- * a letterhead, numbered sections, lists and a signature block. The share keeps the card
- * it was made from escaped inside its own markup, so the page is taken back out of it and
- * laid down as markdown. Nothing is invented here: headings, paragraphs, list items and
- * tables are the document's own, and the card's markdown renderer does the typesetting.
+/* --------------------------------------------------------------- the page, as a page
+ * A code can name a page, and a page is not prose: it carries its own markup and its own
+ * styles. So it is handed over whole and the card frames it, exactly as the workspace was
+ * written. Rewriting it as words loses what it is.
  */
 
 // One pass of the entities a page carries. `&amp;` is last: undoing it first would turn a
@@ -6065,68 +6063,9 @@ function unescapeEntities(value) {
     .replace(/&amp;/gi, "&");
 }
 
-// The words inside one element, with the mark that element carried. Tags that mean
-// nothing to markdown fall away as a space, never as a join.
-function mdWords(html) {
-  return String(html == null ? "" : html)
-    .replace(/<br\s*\/?>/gi, " ")
-    .replace(/<(\/?)(strong|b)\b[^>]*>/gi, "**")
-    .replace(/<(\/?)(em|i)\b[^>]*>/gi, "*")
-    .replace(/<(\/?)(code|kbd|samp)\b[^>]*>/gi, "`")
-    .replace(/<a\b[^>]*?href\s*=\s*"([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (m, href, text) =>
-      /^https?:\/\//i.test(href) ? "[" + mdWords(text) + "](" + href + ")" : mdWords(text))
-    .replace(/<[^>]*>/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function mdTable(table) {
-  const rows = (String(table).match(/<tr\b[\s\S]*?<\/tr>/gi) || [])
-    .map((row) =>
-      (row.match(/<t[hd]\b[^>]*>[\s\S]*?<\/t[hd]>/gi) || []).map((cell) =>
-        mdWords(cell.replace(/^<t[hd]\b[^>]*>/i, "").replace(/<\/t[hd]\s*>$/i, ""))
-      )
-    )
-    .filter((cells) => cells.length);
-  if (!rows.length) return "";
-  const width = rows.reduce((most, cells) => Math.max(most, cells.length), 0);
-  const line = (cells) => "| " + Array.from({ length: width }, (_, i) => cells[i] || "").join(" | ") + " |";
-  const out = [line(rows[0]), "| " + Array.from({ length: width }, () => "---").join(" | ") + " |"];
-  for (let i = 1; i < rows.length; i += 1) out.push(line(rows[i]));
-  return out.join("\n");
-}
-
-function htmlToMarkdown(html) {
-  let s = String(html == null ? "" : html);
-  s = s.replace(/<!--[\s\S]*?-->/g, " ");
-  // Chrome a reader does not need, and anything that would run: the card is words.
-  s = s.replace(/<(script|style|iframe|object|noscript|svg|template|button|form|input|select|textarea)\b[\s\S]*?<\/\1>/gi, " ");
-  s = s.replace(/<(script|style|iframe|object|noscript|svg|template|meta|link|input)\b[^>]*\/?>/gi, " ");
-  s = s.replace(/<table\b[\s\S]*?<\/table>/gi, (table) => "\n\n" + mdTable(table) + "\n\n");
-  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (m, level, inner) =>
-    "\n\n" + "#".repeat(Math.max(1, Number(level) - 1)) + " " + mdWords(inner) + "\n\n");
-  s = s.replace(/<(\/?)(strong|b)\b[^>]*>/gi, "**");
-  s = s.replace(/<(\/?)(em|i)\b[^>]*>/gi, "*");
-  s = s.replace(/<a\b[^>]*?href\s*=\s*"([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (m, href, text) =>
-    /^https?:\/\//i.test(href) ? "[" + mdWords(text) + "](" + href + ")" : mdWords(text));
-  s = s.replace(/<li\b[^>]*>/gi, "\n- ");
-  s = s.replace(/<\/li\s*>/gi, "\n");
-  s = s.replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n");
-  s = s.replace(/<\/(p|div|section|header|footer|article|aside|blockquote|ul|ol|tr|figure|figcaption|table|main)\s*>/gi, "\n\n");
-  s = s.replace(/<br\s*\/?>/gi, "\n");
-  s = s.replace(/<[^>]*>/g, " ");
-  s = unescapeEntities(s);
-  s = s
-    .split("\n")
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .join("\n");
-  return s.replace(/\n{3,}/g, "\n\n").trim();
-}
-
-// The page a share carries, as markdown. A share of ordinary words is left alone: only a
-// card that was itself a page is decoded and laid out, and only when it is big enough to
-// be a document rather than a sentence that happens to contain a tag.
-function documentMarkdown(pageHtml) {
+// The page a share carries, taken back out of the share's own markup. A share of ordinary
+// words carries no page and is left alone, so it still comes back as the words it holds.
+function documentPage(pageHtml) {
   const held = /<div class="body">([\s\S]*?)<\/div>\s*<footer/i.exec(String(pageHtml || ""));
   if (!held) return null;
   let decoded = held[1];
@@ -6135,21 +6074,16 @@ function documentMarkdown(pageHtml) {
     if (next === decoded) break;
     decoded = next;
   }
-  if (!/<!doctype\s+html|<html[\s>]|<article[\s>]/i.test(decoded)) return null;
-  const titled = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(decoded);
-  const name = titled ? unescapeEntities(titled[1]).replace(/\s+/g, " ").trim() : "";
-  const article = /<article\b[\s\S]*<\/article>/i.exec(decoded);
-  const laid = htmlToMarkdown(article ? article[0] : decoded);
-  if (laid.length < 200) return null;
-  const whole = name && !laid.startsWith("# ") ? "# " + name + "\n\n" + laid : laid;
-  if (whole.length <= 24000) return whole;
-  // A card ends on a paragraph, never in the middle of a word.
-  const cut = whole.slice(0, 24000);
-  const stop = cut.lastIndexOf("\n\n");
-  return (stop > 12000 ? cut.slice(0, stop) : cut).trim();
+  const starts = decoded.search(/<!doctype\s+html|<html[\s>]/i);
+  if (starts < 0) return null;
+  decoded = decoded.slice(starts);   // the share's own wrapper is not part of the page
+  // The card frames it sandboxed; the page still goes through the same clean a share
+  // gets, so nothing that would run is carried along with it.
+  const page = shareClean(decoded).trim();
+  return page.length > 400 ? page : null;
 }
 
-async function shareAsMarkdown(env, sharePath) {
+async function shareAsDocument(env, sharePath) {
   if (!env || !env.LTM) return null;
   const id = String(sharePath || "").replace(/^\/s\//, "").trim();
   if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) return null;
@@ -6157,7 +6091,7 @@ async function shareAsMarkdown(env, sharePath) {
     const got = await env.LTM.get("share/" + id + ".html");
     if (!got) return null;
     const page = typeof got.text === "function" ? await got.text() : String(got || "");
-    return documentMarkdown(page);
+    return documentPage(page);
   } catch (err) {
     return null;
   }
@@ -7416,11 +7350,10 @@ async function handleChat(request, env, emit) {
     // A code can also name a page this Worker serves; the words are hers, and the
     // page rides along as the link to the filing rather than as its markup.
     const share = known && /^\/s\/[a-z0-9]+$/i.test(String(known.answer || "").trim()) ? String(known.answer).trim() : null;
-    // A code that names a page is answered with that page, laid out as the document it
-    // is: headings, sections and lists, never the flattened strip of toolbar words the
-    // decision pass carries back.
+    // A code that names a page is answered with that page itself: the card frames it with
+    // its own markup and styles, which is how the workspace was written to be read.
     if (share) {
-      const asPage = await shareAsMarkdown(env, share).catch(() => null);
+      const asPage = await shareAsDocument(env, share).catch(() => null);
       if (asPage) words = asPage;
     }
     if (words && !looksLikeClarifier(words, [])) {
