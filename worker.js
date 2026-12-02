@@ -6714,42 +6714,6 @@ async function araMeans(env, term) {
   }
 }
 
-// A share is stored as a page. What he wants on the card is its words, not the
-// pointer to it, so the same bucket the share route reads is read here.
-function wordsFromHtml(html) {
-  return String(html || "")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li|h[1-6]|tr|section|article|blockquote|pre)>/gi, "\n")
-    .replace(/<li[^>]*>/gi, "• ")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;|&#39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&")
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-async function shareWords(env, pointer) {
-  const m = /^\/s\/([a-z0-9]+)$/i.exec(String(pointer || "").trim());
-  if (!m) return null;
-  if (!env || !env.LTM || typeof env.LTM.get !== "function") return null;
-  try {
-    const obj = await env.LTM.get("share/" + m[1] + ".html");
-    if (!obj) return null;
-    const words = wordsFromHtml(await obj.text()).slice(0, 20000);
-    return words || null;
-  } catch (err) {
-    return null;
-  }
-}
-
 async function storedHit(env, question) {
   const box = truthStore(env);
   const q = lookupKey(question);
@@ -7296,8 +7260,10 @@ async function handleChat(request, env, emit) {
       (row) => lookupKey(row.key || row.asked || "") === lookupKey(prompt)
     );
     const herWords = String(ara.text || "").trim();
-    const fromPage = known ? await shareWords(env, known.answer) : null;
-    const words = fromPage || (known ? herWords || String(known.answer || "").trim() : "");
+    const words = known ? herWords || String(known.answer || "").trim() : "";
+    // A code can also name a page this Worker serves; the words are hers, and the
+    // page rides along as the link to the filing rather than as its markup.
+    const share = known && /^\/s\/[a-z0-9]+$/i.test(String(known.answer || "").trim()) ? String(known.answer).trim() : null;
     if (words && !looksLikeClarifier(words, [])) {
       const knownJudged = await decideForShortcut(ara, step);
       const knownSlim = knownJudged.decision ? slimDecision(knownJudged.decision) : null;
@@ -7306,13 +7272,14 @@ async function handleChat(request, env, emit) {
         prompt,
         answer: words,
         response: words,
-        cards: [{ q: prompt, a: words, provider: "ara", decision: knownSlim }],
+        cards: [{ q: prompt, a: words, provider: "ara", share, decision: knownSlim }],
         provider: "ara",
         route: "means",
         ara: araInfo,
         source: "ara",
-        cacheSource: fromPage ? "ara:means · share" : "ara:means",
-        means: { term: known.key || known.asked || null, domain: known.layer || null, words: fromPage ? "share" : "means" },
+        cacheSource: "ara:means",
+        share,
+        means: { term: known.key || known.asked || null, domain: known.layer || null },
         decision: knownSlim,
         decision_error: knownJudged.error,
         approved: false,
